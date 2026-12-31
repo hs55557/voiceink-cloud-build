@@ -115,7 +115,7 @@ jobs:
           # Workaround for upstream Beingpax/VoiceInk#1180:
           # cohere-metal uses Metal 4 APIs while declaring macOS 15.0 deployment target.
           # Pass MTL_LANGUAGE_REVISION=Metal40 to xcodebuild so Metal shaders compile on Xcode 26.6.
-          sed -i '' 's/CODE_SIGN_ALLOWED=YES/CODE_SIGN_ALLOWED=YES MTL_LANGUAGE_REVISION=Metal40/' Makefile
+          sed -i '' 's/CODE_SIGNING_ALLOWED=YES/CODE_SIGNING_ALLOWED=YES MTL_LANGUAGE_REVISION=Metal40/' Makefile
           grep -n "MTL_LANGUAGE_REVISION" Makefile
           make local LOCAL_CODESIGN_IDENTITY=-
 
