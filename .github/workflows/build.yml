@@ -1,0 +1,138 @@
+name: Build VoiceInk (Local Free Build)
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'VoiceInk git branch or tag to build (default: main)'
+        required: false
+        default: 'main'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+
+    steps:
+      - name: Select newest Xcode and verify tools
+        run: |
+          echo "Available Xcode installations:"
+          ls -d /Applications/Xcode*.app || true
+          echo "Default xcode-select: $(xcode-select -p)"
+          xcodebuild -version || true
+          swift --version || true
+
+          # Prefer newest Xcode 26.x if available and current is older
+          LATEST_XCODE=$(ls -d /Applications/Xcode_26*.app /Applications/Xcode.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$LATEST_XCODE" ]; then
+            echo "Selecting $LATEST_XCODE"
+            sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          fi
+
+          sw_vers
+          xcodebuild -version
+          swift --version
+
+          if ! command -v cmake >/dev/null 2>&1; then
+            echo "Installing cmake via Homebrew..."
+            brew install cmake
+          fi
+          cmake --version
+
+      - name: Ensure Metal Toolchain is available
+        run: |
+          if xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+            echo "Metal Toolchain already available:"
+            xcrun -sdk macosx metal -v
+          else
+            echo "Downloading Metal Toolchain..."
+            xcodebuild -downloadComponent MetalToolchain
+            xcrun -sdk macosx metal -v
+          fi
+
+      - name: Build macOS-only whisper.xcframework
+        run: |
+          set -euo pipefail
+          DEPS_DIR="$HOME/VoiceInk-Dependencies"
+          WHISPER_DIR="$DEPS_DIR/whisper.cpp"
+          mkdir -p "$DEPS_DIR"
+          git clone --depth 1 https://github.com/ggerganov/whisper.cpp.git "$WHISPER_DIR"
+          cd "$WHISPER_DIR"
+
+          # Reuse upstream build-xcframework.sh helper functions for macOS arm64 only
+          sed '/^echo "Building for iOS simulator\.\.\."/,$d' build-xcframework.sh > build-macos-helpers.sh
+          # Restrict dynamic library archs to arm64 for smaller size and faster build
+          sed -i '' 's/archs="arm64 x86_64"/archs="arm64"/g' build-macos-helpers.sh
+          # Prevent set -e cleanup side effects from failing and avoid running other platforms
+          chmod +x build-macos-helpers.sh
+
+          bash -c '
+            set -eo pipefail
+            source ./build-macos-helpers.sh
+
+            echo "Building whisper.cpp for macOS (arm64 only)..."
+            cmake -B build-macos -G Xcode \
+                "${COMMON_CMAKE_ARGS[@]}" \
+                -DCMAKE_OSX_DEPLOYMENT_TARGET=${MACOS_MIN_OS_VERSION} \
+                -DCMAKE_OSX_ARCHITECTURES="arm64" \
+                -DCMAKE_C_FLAGS="${COMMON_C_FLAGS}" \
+                -DCMAKE_CXX_FLAGS="${COMMON_CXX_FLAGS}" \
+                -DWHISPER_COREML="ON" \
+                -DWHISPER_COREML_ALLOW_FALLBACK="ON" \
+                -S .
+            cmake --build build-macos --config Release -- -quiet
+
+            setup_framework_structure "build-macos" "${MACOS_MIN_OS_VERSION}" "macos"
+            combine_static_libraries "build-macos" "Release" "macos" "false"
+
+            mkdir -p build-apple
+            xcodebuild -create-xcframework \
+                -framework "$(pwd)/build-macos/framework/whisper.framework" \
+                -debug-symbols "$(pwd)/build-macos/dSYMs/whisper.dSYM" \
+                -output "$(pwd)/build-apple/whisper.xcframework"
+          '
+
+          test -d "$WHISPER_DIR/build-apple/whisper.xcframework"
+          echo "whisper.xcframework built successfully:"
+          ls -la "$WHISPER_DIR/build-apple/whisper.xcframework"
+
+      - name: Clone Beingpax/VoiceInk and run make local
+        env:
+          BUILD_REF: ${{ inputs.ref || 'main' }}
+        run: |
+          set -euo pipefail
+          echo "Cloning Beingpax/VoiceInk ($BUILD_REF)..."
+          git clone --depth 1 --branch "$BUILD_REF" https://github.com/Beingpax/VoiceInk.git VoiceInk
+          cd VoiceInk
+          echo "Building commit: $(git rev-parse --short HEAD)"
+          make local LOCAL_CODESIGN_IDENTITY=-
+
+          APP_PATH="$HOME/Downloads/VoiceInk.app"
+          test -d "$APP_PATH"
+          echo "Built binary info:"
+          file "$APP_PATH/Contents/MacOS/VoiceInk"
+          echo "App bundle size:"
+          du -sh "$APP_PATH"
+          echo "Info.plist version:"
+          defaults read "$APP_PATH/Contents/Info.plist" CFBundleIdentifier
+          defaults read "$APP_PATH/Contents/Info.plist" CFBundleShortVersionString
+
+      - name: Package VoiceInk.app
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent "$HOME/Downloads/VoiceInk.app" VoiceInk-local-arm64.zip
+          ls -lh VoiceInk-local-arm64.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VoiceInk-local-arm64
+          path: VoiceInk-local-arm64.zip
+          retention-days: 7
